@@ -116,19 +116,24 @@ def message_payload(message, config, recommendation=None):
     from telethon.tl.types import MessageEntityTextUrl
 
     original_text = message.raw_text or ""
+    text = append_recommendation(original_text, recommendation.text if recommendation else None)
     payload = {"chat_id": config["destination_chat_id"],
-               "text": append_recommendation(original_text, recommendation),
+               "text": text,
                "link_preview_options": {"is_disabled": True}}
     text_length = len(original_text.encode("utf-16-le")) // 2
-    links = [{"type": "text_link", "offset": entity.offset,
-              "length": entity.length, "url": entity.url}
-             for entity in (getattr(message, "entities", None) or [])
-             if isinstance(entity, MessageEntityTextUrl)
-             and isinstance(entity.url, str) and entity.url
-             and type(entity.offset) is int and type(entity.length) is int
-             and 0 <= entity.offset < entity.offset + entity.length <= text_length]
-    if links:
-        payload["entities"] = links
+    entities = [{"type": "text_link", "offset": entity.offset,
+                 "length": entity.length, "url": entity.url}
+                for entity in (getattr(message, "entities", None) or [])
+                if isinstance(entity, MessageEntityTextUrl)
+                and isinstance(entity.url, str) and entity.url
+                and type(entity.offset) is int and type(entity.length) is int
+                and 0 <= entity.offset < entity.offset + entity.length <= text_length]
+    if recommendation and recommendation.reply and text != original_text:
+        reply_length = len(recommendation.reply.encode("utf-16-le")) // 2
+        reply_offset = len(text.encode("utf-16-le")) // 2 - reply_length
+        entities.append({"type": "pre", "offset": reply_offset, "length": reply_length})
+    if entities:
+        payload["entities"] = entities
     if config.get("destination_topic_id") is not None:
         payload["message_thread_id"] = config["destination_topic_id"]
     source = str(config["source_chat_id"])

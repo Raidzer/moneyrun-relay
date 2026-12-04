@@ -77,6 +77,12 @@ class AiSettings:
     clarifications_url: str | None = None
 
 
+@dataclass(frozen=True)
+class Recommendation:
+    text: str
+    reply: str = ""
+
+
 def ai_settings():
     enabled = os.getenv("AI_RECOMMENDATIONS_ENABLED", "false").strip().casefold()
     if enabled not in ("true", "false"):
@@ -254,7 +260,7 @@ def _format_recommendation(raw_answer, sources):
     reply = _clean(reply)
     if reply:
         parts.append(f"Вариант ответа Атлету\n{reply}")
-    return "\n\n".join(parts)
+    return Recommendation("\n\n".join(parts), reply)
 
 
 def _xlsx_documents(body):
@@ -528,7 +534,7 @@ class RecommendationSource:
             except (OSError, HTTPException, ValueError, LookupError, TypeError, AttributeError, RecursionError) as error:
                 reason = type(error).__name__
             else:
-                if answer and len(answer.encode("utf-16-le")) // 2 <= limit:
+                if answer and len(answer.text.encode("utf-16-le")) // 2 <= limit:
                     return answer
                 reason = "пустой или слишком длинный ответ"
             LOG.warning("Не удалось подготовить рекомендацию ИИ, попытка %d из %d (%s).",

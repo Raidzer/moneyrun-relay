@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 from telethon.tl.types import (Message, MessageReplyHeader, MessageFwdHeader, PeerChannel, PeerUser,
                               MessageEntityBold, MessageEntityTextUrl)
 from telethon.errors import FloodWaitError
+from ai_recommend import Recommendation
 from relay import (check_unattended_config, main, message_payload, process_message,
                    poll_interval_seconds, read_state, resolve_pending, selected,
                    single_instance, validate_config, write_json, reminder_settings,
@@ -204,12 +205,30 @@ class RelayTests(unittest.TestCase):
         length = len(author.encode("utf-16-le")) // 2
         payload = message_payload(
             message(text, entities=[MessageEntityTextUrl(offset, length, "https://example.test/user")]),
-            CONFIG, "Что проверить\n- сверить ЧССМ",
+            CONFIG, Recommendation("Что проверить\n- сверить ЧССМ"),
         )
         self.assertIn("⚠️ ИИ-рекомендация, может содержать ошибки", payload["text"])
         self.assertTrue(payload["text"].endswith("- сверить ЧССМ"))
         self.assertEqual(payload["entities"], [{"type": "text_link", "offset": offset,
                                                  "length": length, "url": "https://example.test/user"}])
+
+    def test_copyable_block_contains_the_entire_athlete_reply(self):
+        reply = "Добрый день!\n\n" + "Условие перехода на новый грейд. " * 10 + "Хороших тренировок! 🏃"
+        recommendation = Recommendation(f"Что проверить\n- сверить грейд\n\nВариант ответа Атлету\n{reply}", reply)
+        payload = message_payload(message(CREATED), CONFIG, recommendation)
+
+        entity, = payload["entities"]
+        self.assertEqual(entity["type"], "pre")
+        start = entity["offset"] * 2
+        end = start + entity["length"] * 2
+        self.assertEqual(payload["text"].encode("utf-16-le")[start:end].decode("utf-16-le"), reply)
+        self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0]["url"],
+                         "https://t.me/c/1234567890/101")
+
+        full_text = "а" * 4096
+        payload = message_payload(message(full_text), CONFIG, recommendation)
+        self.assertEqual(payload["text"], full_text)
+        self.assertNotIn("entities", payload)
 
     def test_author_and_ticket_links_keep_utf16_offsets(self):
         author = "Иван 🙂 & Пётр"

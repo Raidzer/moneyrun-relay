@@ -81,8 +81,10 @@ class PromptTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(recommender.knowledge, "documents", return_value=[GUIDE_EXCERPT]), \
                 patch.object(ai, "_read_response", return_value=json.dumps(response).encode()) as read:
             answer = await recommender.recommend(TICKET)
-        self.assertTrue(answer.startswith(f"Цитата из правила\n«{RULE_QUOTE}»\n{ai.GUIDE_LABEL}\n{ai.GUIDE_URL}"))
-        self.assertIn("1. Открыть расчёт XP.", answer)
+        self.assertTrue(answer.text.startswith(f"Цитата из правила\n«{RULE_QUOTE}»\n{ai.GUIDE_LABEL}\n{ai.GUIDE_URL}"))
+        self.assertIn("1. Открыть расчёт XP.", answer.text)
+        self.assertEqual(answer.reply, "Понадобятся данные тренировки.")
+        self.assertTrue(answer.text.endswith(f"Вариант ответа Атлету\n{answer.reply}"))
         request = read.call_args.args[0]
         self.assertEqual(request.full_url, SETTINGS.base_url + "/chat/completions")
         self.assertEqual(request.get_header("Authorization"), "Bearer " + SETTINGS.api_key)
@@ -147,7 +149,7 @@ class SourceTests(unittest.TestCase):
             documents = ai._fetch_documents(ai.SHEET_URL, ai._sheet_documents)
         self.assertEqual(documents, [f"Таблица «MR Забота»\n{quote}\n[скрыто]\n[скрыто]"])
         result = {"source": 1, "quote": quote, "analysis": "Сверить источник забега.", "checks": [], "reply": ""}
-        self.assertIn(f"«{quote}»", ai._format_recommendation(json.dumps(result), documents))
+        self.assertIn(f"«{quote}»", ai._format_recommendation(json.dumps(result), documents).text)
 
     def test_csv_and_html(self):
         csv = '"Почему 0 XP?","Сверить пульс\nи расчёт"\r\n'.encode()
@@ -295,7 +297,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         prompt = json.loads(complete.call_args.args[2])
         self.assertEqual(list(prompt["справочные материалы"].values()),
                          snapshot["sheet"] + [GUIDE_EXCERPT, clarification])
-        self.assertIn(f"«{quote}»", recommendation)
+        self.assertIn(f"«{quote}»", recommendation.text)
 
     async def test_absent_context_skips_model(self):
         with patch.object(ai, "_complete") as complete:
@@ -358,8 +360,8 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(ai, "_complete", side_effect=[*failures, answer]) as complete, \
                     self.assertLogs("moneyrun_relay", level="WARNING"):
                 formatted = await self.recommender.recommend(raw_text)
-                self.assertIn("В справочных материалах нет подходящей дословной цитаты.", formatted)
-                self.assertIn("Сверить расчёт XP.", formatted)
+                self.assertIn("В справочных материалах нет подходящей дословной цитаты.", formatted.text)
+                self.assertIn("Сверить расчёт XP.", formatted.text)
             self.assertEqual(complete.call_count, len(failures) + 1)
 
     async def test_api_timeout_applies_to_each_attempt(self):
