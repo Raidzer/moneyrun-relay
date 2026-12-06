@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import signal
 import sys
+from tempfile import TemporaryDirectory
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -32,6 +33,14 @@ ROUTE_KEYS = (
     "source_chat_id", "source_topic_id", "destination_chat_id",
     "destination_topic_id", "club_hashtag",
 )
+
+
+class SessionRequiredError(ValueError):
+    pass
+
+
+class InstanceBusyError(RuntimeError):
+    pass
 
 
 def load_config():
@@ -329,8 +338,7 @@ def check_unattended_config(config, command):
         raise ValueError("Для запуска без терминала задай переменные окружения "
                          "или заполни config.json: " + ", ".join(missing))
     if not (LOCAL / "reader.session").is_file():
-        raise ValueError("Нет .local/reader.session. Сначала выполни вход локально "
-                         "и перенеси сохранённую сессию в папку данных контейнера.")
+        raise SessionRequiredError("Нет .local/reader.session. Требуется вход в Telegram.")
 
 
 class TelegramProxyHandler(ProxyHandler):
@@ -570,11 +578,11 @@ async def run_tracking(client, source, config, store, stop, poll_interval, setti
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         connection_lost = disconnected in done and not stop.is_set()
-        if connection_lost:
-            stop.set()
         for task in done:
             if task is not disconnected:
                 task.result()
+        if connection_lost:
+            stop.set()
         if stop.is_set():
             if not reader.done() and (preparing_recommendation or store.state["pending_id"] is None):
                 reader.cancel()  # До обращения к Telegram можно остановиться без изменения позиции.
@@ -609,7 +617,7 @@ def single_instance():
                 import fcntl
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise RuntimeError("Другая копия программы уже использует эту папку.") from None
+            raise InstanceBusyError("Другая копия программы уже использует эту папку.") from None
         try:
             yield
         finally:
@@ -620,10 +628,83 @@ def single_instance():
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-async def main(args):
+def reader_client(config, session, proxy):
     from telethon import TelegramClient
 
+    api_id = int(config.get("api_id") or input("API ID с my.telegram.org: "))
+    api_hash = config.get("api_hash") or getpass("API hash (ввод скрыт): ")
+    return TelegramClient(str(session), api_id, api_hash, receive_updates=False,
+                          proxy=("http", proxy.hostname, proxy.port) if proxy else None)
+
+
+async def login(config):
+    validate_config(config)
+    proxy = telegram_proxy()
+    with TemporaryDirectory(dir=LOCAL) as folder:
+        session = Path(folder) / "reader"
+        client = reader_client(config, session, proxy)
+        try:
+            await client.start(phone=lambda: input("Номер телефона Telegram: "),
+                               code_callback=lambda: getpass("Код Telegram (ввод скрыт): "),
+                               password=lambda: getpass("Пароль Telegram (ввод скрыт): "))
+            if await client.is_bot():
+                raise ValueError("Для чтения источника нужен вход в пользовательский аккаунт.")
+            async for dialog in client.iter_dialogs():
+                if dialog.id == config["source_chat_id"]:
+                    await client.get_messages(dialog.input_entity, limit=1)
+                    break
+            else:
+                raise ValueError("Группа-источник отсутствует в диалогах этого аккаунта.")
+        finally:
+            await client.disconnect()
+        session.with_suffix(".session").replace(LOCAL / "reader.session")
+    print("Вход в Telegram выполнен. Чтение группы-источника проверено.")
+
+
+def shutdown_event():
+    stop = asyncio.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+    return stop
+
+
+def session_identity():
+    try:
+        info = (LOCAL / "reader.session").stat()
+    except FileNotFoundError:
+        return ()
+    return info.st_dev, info.st_ino
+
+
+async def run_waiting_for_login(args):
+    stop = shutdown_event()
+    waiting_for = None
+    while not stop.is_set():
+        if waiting_for is None or session_identity() != waiting_for:
+            try:
+                with single_instance():
+                    try:
+                        await main(args, stop=stop)
+                        return
+                    except SessionRequiredError as error:
+                        # Новая сессия появляется атомарно после проверки и закрытия SQLite.
+                        waiting_for = session_identity()
+                        LOG.warning("%s Открой Console в Portainer и выполни python relay.py login.", error)
+            except InstanceBusyError:
+                if waiting_for is None:
+                    raise
+        await wait_or_stop(stop, 2)
+
+
+async def main(args, *, stop=None):
+    from telethon.errors import AuthKeyDuplicatedError, UnauthorizedError
+
     config = load_config()
+    if args.command == "login":
+        if args.non_interactive or not sys.stdin.isatty():
+            raise ValueError("Для login нужен интерактивный терминал, например Console в Portainer.")
+        await login(config)
+        return
     if args.command == "ai-test":
         recommender = RecommendationSource.from_env(LOCAL)
         if recommender is None:
@@ -659,17 +740,13 @@ async def main(args):
         read_state(state_path, route)  # Сначала разрешить старую неподтверждённую отправку.
     if args.non_interactive:
         check_unattended_config(config, args.command)
-    stop = asyncio.Event()
     if args.command == "run":
+        if stop is None:
+            stop = shutdown_event()
         poll_interval = poll_interval_seconds()
         settings = reminder_settings()
         use_jokes = jokes_enabled()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            signal.signal(sig, lambda *_: stop.set())
-    api_id = int(config.get("api_id") or input("API ID с my.telegram.org: "))
-    api_hash = config.get("api_hash") or getpass("API hash (ввод скрыт): ")
-    client = TelegramClient(str(LOCAL / "reader"), api_id, api_hash, receive_updates=False,
-                            proxy=("http", proxy.hostname, proxy.port) if proxy else None)
+    client = reader_client(config, LOCAL / "reader", proxy)
     store = None
     try:
         if args.command == "run" and store_path.exists():
@@ -677,8 +754,8 @@ async def main(args):
             store.ensure_no_pending()
         if args.non_interactive:
             await client.connect()
-            if not await client.is_user_authorized():
-                raise ValueError("Сессия Telegram недействительна. Нужен повторный вход локально.")
+            if await client.get_me() is None:
+                raise SessionRequiredError("Сессия Telegram недействительна. Требуется повторный вход.")
         else:
             await client.start()
         if await client.is_bot():
@@ -731,6 +808,10 @@ async def main(args):
         print(f"Анекдоты: {'включены' if use_jokes else 'выключены'}.")
         await run_tracking(client, source, config, store, stop, poll_interval, settings, token, bot,
                            use_jokes=use_jokes)
+    except (AuthKeyDuplicatedError, UnauthorizedError):
+        if not args.non_interactive:
+            raise
+        raise SessionRequiredError("Сессия Telegram недействительна. Требуется повторный вход.") from None
     finally:
         try:
             await client.disconnect()
@@ -745,8 +826,8 @@ if __name__ == "__main__":
     logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s")
     LOG.setLevel(logging.INFO)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("chats", "preview", "run", "resolve", "test", "ai-test"),
-                        help="chats — ID групп; preview — просмотр; run — пересылка; "
+    parser.add_argument("command", choices=("chats", "login", "preview", "run", "resolve", "test", "ai-test"),
+                        help="chats — ID групп; login — вход в Telegram; preview — просмотр; run — пересылка; "
                              "resolve — проверка отправки; test — последние сообщения клуба; "
                              "ai-test — проверка ИИ синтетическим запросом")
     parser.add_argument("--count", type=int, choices=(1, 2, 3), default=3,
@@ -759,6 +840,8 @@ if __name__ == "__main__":
     try:
         if args.command == "ai-test":
             asyncio.run(main(args))
+        elif args.command == "run" and args.non_interactive:
+            asyncio.run(run_waiting_for_login(args))
         else:
             with single_instance():
                 asyncio.run(main(args))

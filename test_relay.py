@@ -1,6 +1,7 @@
 """Проверки без Telegram, токенов и отправки сообщений."""
 
 import asyncio
+from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from http.client import IncompleteRead
 from io import BytesIO
@@ -17,12 +18,13 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 from telethon.tl.types import (Message, MessageReplyHeader, MessageFwdHeader, PeerChannel, PeerUser,
                               MessageEntityBold, MessageEntityTextUrl)
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, RPCError, SessionRevokedError
 from ai_recommend import Recommendation
 from relay import (check_unattended_config, main, message_payload, process_message,
                    poll_interval_seconds, read_state, resolve_pending, selected,
                    single_instance, validate_config, write_json, reminder_settings,
-                   quiet_hours, reminder_payloads, run_tracking, bot_call, bot_request, BotRateLimitError,
+                   quiet_hours, reminder_payloads, run_tracking, run_waiting_for_login,
+                   bot_call, bot_request, BotRateLimitError,
                    ROUTE_KEYS)
 from tracking import TicketStore
 
@@ -57,6 +59,7 @@ async def skip_poll_delay(event, seconds):
 
 def mock_client():
     client = AsyncMock()
+    client.get_me.return_value = SimpleNamespace()
     client.disconnect_future = asyncio.get_running_loop().create_future()
     type(client).disconnected = PropertyMock(side_effect=lambda: asyncio.shield(client.disconnect_future))
     return client
@@ -527,6 +530,24 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                     client.disconnect_future.exception()
                 store.close()
 
+    async def test_revoked_session_with_disconnect_still_allows_login_wait(self):
+        with TemporaryDirectory() as folder, \
+             closing(TicketStore(Path(folder) / "tickets.sqlite3", CONFIG, initial_id=100)) as store:
+            stop, client = asyncio.Event(), mock_client()
+            type(client).disconnected = PropertyMock(return_value=client.disconnect_future)
+
+            async def read(*args, **kwargs):
+                client.disconnect_future.set_result(None)
+                raise SessionRevokedError(None)
+
+            client.get_messages.side_effect = read
+            with patch("relay.command_loop", side_effect=idle_commands):
+                with self.assertRaises(SessionRevokedError):
+                    await asyncio.wait_for(run_tracking(
+                        client, object(), CONFIG, store, stop, 60,
+                        {"interval": 14400, "start": 1380, "end": 540}, "dummy", BOT), 1)
+            self.assertFalse(stop.is_set())
+
     async def test_cancelling_tracking_keeps_library_disconnect_future_pending(self):
         with TemporaryDirectory() as folder:
             store = TicketStore(Path(folder) / "tickets.sqlite3", CONFIG, initial_id=100)
@@ -909,7 +930,6 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                                              "api_hash": "dummy", "bot_token": "dummy"})
             write_json(root / "state.json", {"route": CONFIG, "last_id": 3})
             client = mock_client()
-            client.is_user_authorized.return_value = True
             client.is_bot.return_value = False
             client.get_entity.return_value = SimpleNamespace(noforwards=False)
             client.get_messages.side_effect = [[message(message_id=1000)],
@@ -954,7 +974,6 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                 write_json(root / "config.json", {**CONFIG, "api_id": 1234,
                                                  "api_hash": "dummy", "bot_token": "dummy"})
                 client = mock_client()
-                client.is_user_authorized.return_value = True
                 client.is_bot.return_value = False
                 client.get_entity.return_value = SimpleNamespace(noforwards=False)
                 client.get_messages.return_value = []
@@ -992,7 +1011,6 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             write_json(root / "config.json", {**CONFIG, "api_id": 1234,
                                              "api_hash": "dummy", "bot_token": "dummy"})
             client = mock_client()
-            client.is_user_authorized.return_value = True
             client.is_bot.return_value = False
             client.get_entity.return_value = SimpleNamespace(noforwards=False)
             client.get_messages.side_effect = [[message(message_id=100)], [message(CREATED)]]
@@ -1126,7 +1144,6 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                     stop.set()
 
             client = mock_client()
-            client.is_user_authorized.return_value = True
             client.is_bot.return_value = False
             client.get_entity.return_value = SimpleNamespace(noforwards=False)
             client.get_messages.side_effect = read
@@ -1176,7 +1193,6 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                         yield item
 
                 client = mock_client()
-                client.is_user_authorized.return_value = True
                 client.is_bot.return_value = False
                 client.get_entity.return_value = SimpleNamespace(noforwards=False)
                 client.iter_messages = iterate
@@ -1232,7 +1248,6 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                 write_json(root / "config.json", {**CONFIG, "api_id": 1234,
                                                  "api_hash": "dummy", "bot_token": "dummy"})
                 client = mock_client()
-                client.is_user_authorized.return_value = True
                 client.is_bot.return_value = False
                 client.get_entity.return_value = SimpleNamespace(noforwards=False)
                 client.get_messages.side_effect = [[message(message_id=100)], outcome]
@@ -1267,7 +1282,6 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             write_json(root / "config.json", {**CONFIG, "api_id": 1234,
                                              "api_hash": "dummy", "bot_token": "dummy"})
             client = mock_client()
-            client.is_user_authorized.return_value = True
             client.is_bot.return_value = False
             client.get_entity.return_value = SimpleNamespace(noforwards=False)
             client.get_messages.side_effect = [[message(message_id=100)], [message(CREATED)]]
@@ -1299,7 +1313,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             write_json(root / "config.json", {**CONFIG, "api_id": 1234,
                                              "api_hash": "dummy", "bot_token": "dummy"})
             client = mock_client()
-            client.is_user_authorized.return_value = False
+            client.get_me.return_value = None
             with patch("relay.ROOT", root), patch("relay.LOCAL", root), \
                  patch("telethon.TelegramClient", return_value=client), \
                  patch("relay.signal.signal"), patch("builtins.input") as prompt:
@@ -1307,6 +1321,99 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                     await main(SimpleNamespace(command="run", non_interactive=True))
             prompt.assert_not_called()
             client.start.assert_not_awaited()
+            client.disconnect.assert_awaited_once()
+
+    async def test_unattended_run_resumes_from_saved_position_after_console_login(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            session = root / "reader.session"
+            session.write_bytes(b"expired")
+            write_json(root / "config.json", {**CONFIG, "api_id": 1234,
+                                             "api_hash": "dummy", "bot_token": "dummy"})
+            store = TicketStore(root / "tickets.sqlite3", CONFIG, initial_id=123)
+            store.close()
+            expired, refreshed, interactive = mock_client(), mock_client(), MagicMock()
+            expired.get_me.return_value = None
+            refreshed.is_bot.return_value = False
+            refreshed.get_entity.return_value = SimpleNamespace(noforwards=False)
+            interactive.start = AsyncMock()
+            interactive.is_bot = AsyncMock(return_value=False)
+            interactive.get_messages = AsyncMock(return_value=[])
+            interactive.disconnect = AsyncMock()
+
+            async def dialogs():
+                yield SimpleNamespace(id=CONFIG["source_chat_id"], input_entity=object())
+
+            interactive.iter_dialogs.side_effect = dialogs
+
+            def build_client(path, *args, **kwargs):
+                session_path = Path(path).with_suffix(".session")
+                if session_path == session:
+                    return refreshed if session.read_bytes() == b"fresh" else expired
+                session_path.write_bytes(b"fresh")
+                return interactive
+
+            waits = 0
+
+            async def wait_for_console(stop, seconds):
+                nonlocal waits
+                waits += 1
+                expired.disconnect.assert_awaited_once()
+                if waits == 2:
+                    console.enter_context(single_instance())
+                    await main(SimpleNamespace(command="login", non_interactive=False))
+                elif waits == 3:
+                    console.close()
+
+            async def track(client, source, config, store, *args, **kwargs):
+                self.assertIs(client, refreshed)
+                self.assertEqual(store.state["last_id"], 123)
+
+            with patch("relay.ROOT", root), patch("relay.LOCAL", root), patch("relay.signal.signal"), \
+                 patch("relay.sys.stdin.isatty", return_value=True), patch("builtins.print"), \
+                 patch("telethon.TelegramClient", side_effect=build_client), \
+                 patch("relay.wait_or_stop", side_effect=wait_for_console), \
+                 patch("relay.bot_call", return_value=BOT), patch("relay.run_tracking", side_effect=track) as worker, \
+                 self.assertLogs("moneyrun_relay", "WARNING") as logs, ExitStack() as console:
+                await asyncio.wait_for(run_waiting_for_login(SimpleNamespace(command="run", non_interactive=True)), 2)
+            self.assertEqual(waits, 3)
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("python relay.py login", logs.output[0])
+            worker.assert_awaited_once()
+            refreshed.disconnect.assert_awaited_once()
+
+    async def test_unattended_run_can_stop_while_waiting_for_first_login(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            write_json(root / "config.json", {**CONFIG, "api_id": 1234,
+                                             "api_hash": "dummy", "bot_token": "dummy"})
+            handlers = {}
+
+            async def stop_container(stop, seconds):
+                with single_instance():
+                    handlers[signal.SIGTERM](signal.SIGTERM, None)
+
+            with patch("relay.ROOT", root), patch("relay.LOCAL", root), \
+                 patch("relay.signal.signal", side_effect=lambda sig, handler: handlers.update({sig: handler})), \
+                 patch("telethon.TelegramClient") as client, patch("relay.wait_or_stop", side_effect=stop_container), \
+                 self.assertLogs("moneyrun_relay", "WARNING") as logs:
+                await asyncio.wait_for(run_waiting_for_login(SimpleNamespace(command="run", non_interactive=True)), 2)
+            self.assertIn("Нет .local/reader.session", logs.output[0])
+            client.assert_not_called()
+
+    async def test_unattended_run_does_not_wait_for_login_on_other_rpc_errors(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "reader.session").touch()
+            write_json(root / "config.json", {**CONFIG, "api_id": 1234,
+                                             "api_hash": "dummy", "bot_token": "dummy"})
+            client = mock_client()
+            client.get_me.side_effect = RPCError(None, "temporary failure", 500)
+            with patch("relay.ROOT", root), patch("relay.LOCAL", root), patch("relay.signal.signal"), \
+                 patch("telethon.TelegramClient", return_value=client), patch("relay.wait_or_stop") as wait:
+                with self.assertRaises(RPCError):
+                    await run_waiting_for_login(SimpleNamespace(command="run", non_interactive=True))
+            wait.assert_not_called()
             client.disconnect.assert_awaited_once()
 
 

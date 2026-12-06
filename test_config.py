@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import telethon
 
@@ -123,6 +123,88 @@ class ConfigTests(ConfigFixture, unittest.TestCase):
 
 
 class ConfigLifecycleTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_login_replaces_session_only_after_reading_source_and_disconnecting(self):
+        session = self.local / "reader.session"
+        session.write_bytes(b"previous session")
+        database = self.local / "tickets.sqlite3"
+        TicketStore(database, ROUTE, initial_id=100, now=0).close()
+        original_database = database.read_bytes()
+        source = SimpleNamespace(id=ROUTE["source_chat_id"], input_entity=object())
+        client = AsyncMock()
+        client.is_bot.return_value = False
+        temporary_sessions = []
+
+        async def dialogs():
+            yield SimpleNamespace(id=ROUTE["destination_chat_id"], input_entity=object())
+            yield source
+
+        client.iter_dialogs = Mock(side_effect=dialogs)
+
+        def create_client(path, *args, **kwargs):
+            temporary_session = Path(path).with_suffix(".session")
+            self.assertEqual(temporary_session.parent.parent, self.local)
+            self.assertFalse(temporary_session.exists())
+            temporary_session.write_bytes(b"new session")
+            temporary_sessions.append(temporary_session)
+            return client
+
+        async def login(**kwargs):
+            self.assertEqual(kwargs["code_callback"](), "12345")
+
+        async def disconnect():
+            client.get_messages.assert_awaited_once_with(source.input_entity, limit=1)
+            self.assertEqual(session.read_bytes(), b"previous session")
+
+        client.start.side_effect = login
+        client.disconnect.side_effect = disconnect
+        with patch.dict("os.environ", ENV), patch("relay.sys.stdin.isatty", return_value=True), \
+             patch.object(telethon, "TelegramClient", side_effect=create_client), \
+             patch("relay.getpass", return_value="12345") as hidden_input, patch("builtins.print"):
+            await relay.main(SimpleNamespace(command="login", non_interactive=False))
+
+        hidden_input.assert_called_once()
+        client.start.assert_awaited_once()
+        client.disconnect.assert_awaited_once()
+        self.assertEqual(session.read_bytes(), b"new session")
+        self.assertEqual(database.read_bytes(), original_database)
+        self.assertFalse(temporary_sessions[0].parent.exists())
+
+    async def test_rejected_or_interrupted_login_preserves_session_and_ticket_database(self):
+        session = self.local / "reader.session"
+        session.write_bytes(b"previous session")
+        database = self.local / "tickets.sqlite3"
+        TicketStore(database, ROUTE, initial_id=100, now=0).close()
+        original_database = database.read_bytes()
+
+        async def no_source():
+            yield SimpleNamespace(id=ROUTE["destination_chat_id"], input_entity=object())
+
+        for interruption, error in ((KeyboardInterrupt(), KeyboardInterrupt), (None, ValueError)):
+            with self.subTest(error=error):
+                client = AsyncMock()
+                client.is_bot.return_value = False
+                client.start.side_effect = interruption
+                client.iter_dialogs = Mock(side_effect=no_source)
+                temporary_sessions = []
+
+                def create_client(path, *args, **kwargs):
+                    temporary_session = Path(path).with_suffix(".session")
+                    self.assertEqual(temporary_session.parent.parent, self.local)
+                    temporary_session.write_bytes(b"unverified session")
+                    temporary_sessions.append(temporary_session)
+                    return client
+
+                with patch.dict("os.environ", ENV), patch("relay.sys.stdin.isatty", return_value=True), \
+                     patch.object(telethon, "TelegramClient", side_effect=create_client), patch("builtins.print"):
+                    with self.assertRaises(error):
+                        await relay.main(SimpleNamespace(command="login", non_interactive=False))
+
+                client.disconnect.assert_awaited_once()
+                client.get_messages.assert_not_awaited()
+                self.assertEqual(session.read_bytes(), b"previous session")
+                self.assertEqual(database.read_bytes(), original_database)
+                self.assertFalse(temporary_sessions[0].parent.exists())
+
     async def test_telegram_proxy_is_passed_to_telethon(self):
         client = AsyncMock()
         client.is_bot.return_value = False
@@ -186,7 +268,7 @@ class ConfigLifecycleTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
         (self.local / "reader.session").touch()
         (self.local / "tracking.initialized").write_text("1\n", encoding="ascii")
         client = AsyncMock()
-        client.is_user_authorized.return_value = True
+        client.get_me.return_value = SimpleNamespace()
         client.is_bot.return_value = False
         client.get_entity.return_value = SimpleNamespace(noforwards=False)
         bot = {"type": "supergroup", "id": 1, "username": "test_bot", "status": "administrator"}
